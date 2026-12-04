@@ -1,0 +1,26 @@
+[project]
+name = "dimtool"
+version = "0.1.0"
+description = "从产品折页 PDF 提取可编辑的整车尺寸图（侧视图、俯视图、整图），可调用 Illustrator 另存 .ai"
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24",
+    "rapidocr>=3.0",
+    "onnxruntime>=1.17",
+    "numpy",
+    "opencv-python-headless",
+    "tkinterdnd2>=0.4",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.6"]
+
+[project.scripts]
+dimtool = "dimtool.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

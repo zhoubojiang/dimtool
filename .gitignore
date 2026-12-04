@@ -1,0 +1,8 @@
+样本/
+输出/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.DS_Store
