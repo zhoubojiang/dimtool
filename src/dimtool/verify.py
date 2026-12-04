@@ -64,11 +64,29 @@ def 核验(原: fitz.Page, 新: fitz.Page, 替换: list, 差异图路径=None, d
     mask = np.zeros(diff.shape, bool)
     偏差们 = []
     for p in 替换:
-        r = p.字形 + (-MARGIN, -MARGIN, MARGIN, MARGIN)
-        x0, y0 = max(int(r.x0 * s), 0), max(int(r.y0 * s), 0)
-        x1, y1 = min(int(np.ceil(r.x1 * s)), diff.shape[1]), min(int(np.ceil(r.y1 * s)), diff.shape[0])
-        mask[y0:y1, x0:x1] = True
-        ka, kb = _墨迹框(a[y0:y1, x0:x1]), _墨迹框(b[y0:y1, x0:x1])
+        if getattr(p, "角度", None) is not None:
+            # 斜排文字：文字区为沿文字方向的斜矩形，外接框里穿过的尺寸线不算文字区
+            import cv2
+            from .textify import 斜排框
+            o, u0, v0, u1, v1 = p.斜排参数
+            角 = 斜排框(o, p.角度, u0, v0, u1, v1, MARGIN)
+            poly = np.array([[q.x * s, q.y * s] for q in 角], np.float32)
+            局 = np.zeros(diff.shape, np.uint8)
+            cv2.fillPoly(局, [np.round(poly).astype(np.int32)], 1)
+            局 = cv2.dilate(局, np.ones((3, 3), np.uint8)) > 0
+            mask |= 局
+            ys, xs = np.nonzero(局)
+            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+            白 = ~局[y0:y1, x0:x1]
+            aa, bb = a[y0:y1, x0:x1].copy(), b[y0:y1, x0:x1].copy()
+            aa[白], bb[白] = 255, 255
+            ka, kb = _墨迹框(aa), _墨迹框(bb)
+        else:
+            r = p.字形 + (-MARGIN, -MARGIN, MARGIN, MARGIN)
+            x0, y0 = max(int(r.x0 * s), 0), max(int(r.y0 * s), 0)
+            x1, y1 = min(int(np.ceil(r.x1 * s)), diff.shape[1]), min(int(np.ceil(r.y1 * s)), diff.shape[0])
+            mask[y0:y1, x0:x1] = True
+            ka, kb = _墨迹框(a[y0:y1, x0:x1]), _墨迹框(b[y0:y1, x0:x1])
         if ka is None or kb is None:
             偏差们.append(单项偏差(p.文字, None, p.字形))
         else:

@@ -1,6 +1,6 @@
 [project]
 name = "dimtool"
-version = "0.1.0"
+version = "0.2.0"
 description = "从产品折页 PDF 提取可编辑的整车尺寸图（侧视图、俯视图、整图），可调用 Illustrator 另存 .ai"
 requires-python = ">=3.11"
 dependencies = [

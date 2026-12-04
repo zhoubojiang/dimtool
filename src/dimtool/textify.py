@@ -48,6 +48,9 @@ class 替换项:
     字号: float = 0
     水平缩放: float = 1
     描边: bool = False
+    角度: float | None = None  # 斜排文字：基线方向（页面坐标，度，y 向下为正）
+    斜排参数: tuple | None = None  # 斜排文字：文字坐标系下的墨迹范围 (原点, u0, v0, u1, v1)
+    字形们: list = field(default_factory=list)  # 斜排文字：逐个字形的范围（逐个删除，避免误删同框的线）
 
 
 @dataclass
@@ -97,7 +100,8 @@ def _ocr(page, rot):
                     continue
                 (ax, ay), (bx, by) = box[0], box[1]  # 文字框上边（图像坐标）
                 斜 = abs(math.degrees(math.atan2(by - ay, bx - ax)))
-                out.append({"t": t, "s": float(s), "rc": rc, "竖排": rot != 0, "倾斜": min(斜, abs(180 - 斜))})
+                out.append({"t": t, "s": float(s), "rc": rc, "竖排": rot != 0, "倾斜": min(斜, abs(180 - 斜)),
+                            "四角": pts})  # 页面坐标：左上、右上、右下、左下（按文字方向）
     return out
 
 
@@ -132,6 +136,25 @@ def _已有文字(page):
                 if s["text"].strip():
                     spans.append((fitz.Rect(s["bbox"]), s["text"].strip()))
     return spans
+
+
+def _画(pg, d, m: fitz.Matrix):
+    """把一个图形按矩阵 m 变换后用黑色画到 pg 上（矩形按四边形画，旋转后不变形）。"""
+    sh = pg.new_shape()
+    for it in d["items"]:
+        k = it[0]
+        if k == "l":
+            sh.draw_line(it[1] * m, it[2] * m)
+        elif k == "c":
+            sh.draw_bezier(it[1] * m, it[2] * m, it[3] * m, it[4] * m)
+        elif k == "re":
+            sh.draw_quad(fitz.Rect(it[1]).quad * m)
+        elif k == "qu":
+            sh.draw_quad(it[1] * m)
+    sh.finish(fill=(0, 0, 0) if d.get("fill") is not None else None,
+              color=(0, 0, 0) if d.get("color") is not None else None,
+              width=max(d.get("width") or 0, 0.3), even_odd=bool(d.get("even_odd")), closePath=bool(d.get("closePath")))
+    sh.commit()
 
 
 def _干净图(drawings, clip: fitz.Rect, rot: int):
@@ -329,6 +352,135 @@ def _近色(c, 参考, 容差=0.3):
     return sum((a - b) ** 2 for a, b in zip(c, 参考)) ** 0.5 <= 容差
 
 
+def _路径点(d) -> list[fitz.Point]:
+    """图形路径上的点（曲线按参数采样，不用控制点，免得量出的范围偏大）。"""
+    ps = []
+    for it in d["items"]:
+        k = it[0]
+        if k == "l":
+            ps += [it[1], it[2]]
+        elif k == "c":
+            p0, p1, p2, p3 = it[1:5]
+            for i in range(11):
+                t = i / 10
+                a, b, c, e = (1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t ** 3
+                ps.append(fitz.Point(a * p0.x + b * p1.x + c * p2.x + e * p3.x, a * p0.y + b * p1.y + c * p2.y + e * p3.y))
+        elif k == "re":
+            r = it[1]
+            ps += [r.tl, r.tr, r.br, r.bl]
+        elif k == "qu":
+            q = it[1]
+            ps += [q.ul, q.ur, q.lr, q.ll]
+    return ps
+
+
+def _控制点框(d) -> fitz.Rect:
+    r = fitz.Rect(d["rect"])
+    for it in d["items"]:
+        for q in it[1:]:
+            if isinstance(q, fitz.Point):
+                r.include_point(q)
+    return r
+
+
+def 斜排框(o: fitz.Point, 角度: float, u0, v0, u1, v1, 外扩=0.0) -> list[fitz.Point]:
+    """文字坐标系（原点 o、基线方向为 角度）中的矩形，换回页面坐标的四个角。"""
+    a = math.radians(角度)
+    eu, ev = fitz.Point(math.cos(a), math.sin(a)), fitz.Point(-math.sin(a), math.cos(a))
+    return [o + eu * u + ev * v for u, v in ((u0 - 外扩, v0 - 外扩), (u1 + 外扩, v0 - 外扩),
+                                              (u1 + 外扩, v1 + 外扩), (u0 - 外扩, v1 + 外扩))]
+
+
+def _斜排字形(page, it, drawings, 字体文件, 中, 结果) -> 替换项 | None:
+    """斜着写的尺寸文字（如沿半径线标注的 R12150）：在文字自身的坐标系里量字形，按同样角度写回。"""
+    P = it["四角"]
+    o = P[0]
+    e = P[1] - P[0]
+    L = abs(e)
+    if L < 1:
+        return None
+    eu = e / L
+    ev = fitz.Point(-eu.y, eu.x)
+    H = abs((P[3] - P[0]).x * ev.x + (P[3] - P[0]).y * ev.y)
+    pad = 0.15 * H
+
+    def 投(p):
+        q = p - o
+        return q.x * eu.x + q.y * eu.y, q.x * ev.x + q.y * ev.y
+
+    def 在框内(d):
+        for p in _路径点(d):
+            u, v = 投(p)
+            if not (-pad <= u <= L + pad and -pad <= v <= H + pad):
+                return False
+        return True
+
+    区 = it["rc"] + (-pad, -pad, pad, pad)
+    内 = [d for d in drawings if d["rect"] in 区 and 在框内(d)]
+    g = [d for d in 内 if (d.get("fill") is not None or d.get("color") is not None)
+         and not (min(d["rect"].width, d["rect"].height) < 0.35 and max(d["rect"].width, d["rect"].height) > 2.0
+                  and d.get("fill") is None)]
+    填 = [d for d in g if d.get("fill") is not None]
+    if 填:
+        主色 = collections.Counter(_色(d) for d in 填).most_common(1)[0][0]
+        g = [d for d in 填 if _色(d) == 主色]
+    位置 = [round(v, 1) for v in it["rc"]]
+    if not g:
+        结果.跳过.append(f"未找到轮廓（斜排）：{it['t']} @{位置}")
+        return None
+    uv = [投(p) for d in g for p in _路径点(d)]
+    u0, u1 = min(a for a, _ in uv), max(a for a, _ in uv)
+    v0, v1 = min(b for _, b in uv), max(b for _, b in uv)
+    高 = (v1 - v0) * (0.716 / 0.93 if "(" in it["t"] else 1)
+    if 中 and abs(高 - 中) > 中 * 0.25:
+        结果.跳过.append(f"字高不符（斜排，{高:.1f}pt，常规 {中:.1f}pt），疑似误认：{it['t']} @{位置}")
+        return None
+    x0, y0, x1, y1 = _墨迹(字体文件, it["t"])
+    长宽比 = ((u1 - u0) / (v1 - v0)) / ((x1 - x0) / (y1 - y0))
+    if not 0.6 <= 长宽比 <= 1.5:
+        结果.跳过.append(f"长宽比不符（斜排，为标准字形的 {长宽比:.2f} 倍），疑似误认：{it['t']} @{位置}")
+        return None
+    其他 = [d for d in 内 if all(d is not x for x in g)]
+    if len(其他) > 2:
+        结果.跳过.append(f"字形范围内夹有 {len(其他)} 个其他图形，判定不是文字（斜排）：{it['t']} @{位置}")
+        return None
+    角度 = math.degrees(math.atan2(eu.y, eu.x))
+    # OCR 的方向分类会把倒着的文字转正后识别，但框的角点顺序不变：两个方向都试，取识别结果对得上的
+    if not _方向对(page, g, o, 角度, u0, v0, u1, v1, it["t"]):
+        if _方向对(page, g, o, 角度 + 180, u0, v0, u1, v1, it["t"]):
+            # 反向：文字坐标系原点移到对角，u、v 取反
+            o = o + eu * (u0 + u1) + ev * (v0 + v1)
+            角度 += 180
+        else:
+            结果.跳过.append(f"斜排文字方向无法确定，未处理：{it['t']} @{位置}")
+            return None
+    色 = collections.Counter(_色(d) for d in g).most_common(1)[0][0]
+    描边 = all(d.get("fill") is None for d in g)
+    u = _并(g)
+    字形们 = [_控制点框(d) for d in g]  # MuPDF 按含控制点的范围判断是否被删除框盖住
+    return 替换项(it["t"], it["s"], False, u, 色, 描边=描边, 角度=角度 % 360,
+                斜排参数=(o, u0, v0, u1, v1), 字形们=字形们)
+
+
+def _方向对(page, g, o, 角度, u0, v0, u1, v1, t) -> bool:
+    """把字形转成水平（按给定方向）单独渲染，只识别不检测，看能否读出同样的文字。"""
+    a = math.radians(角度)
+    doc = fitz.open()
+    H = v1 - v0
+    pg = doc.new_page(width=(u1 - u0) + 2 * H, height=3 * H)
+    外 = _并(g)
+    中心 = fitz.Point((外.x0 + 外.x1) / 2, (外.y0 + 外.y1) / 2)
+    # 页面变换：平移到原点 → 旋转 -角度 → 平移到新页中心
+    m = fitz.Matrix(1, 0, 0, 1, -中心.x, -中心.y) * fitz.Matrix(math.cos(-a), math.sin(-a), -math.sin(-a), math.cos(-a), 0, 0) \
+        * fitz.Matrix(1, 0, 0, 1, pg.rect.width / 2, pg.rect.height / 2)
+    for d in g:
+        _画(pg, d, m)
+    img = _图像(pg, fitz.Matrix(ZOOM, ZOOM))
+    r = 引擎(仅识别=True)(img)
+    txt = (r.txts or [""])[0].replace(" ", "") if r.txts else ""
+    return txt == t
+
+
 def _中位字高(计划):
     hs = sorted(p.字形.width if p.竖排 else p.字形.height for p in 计划)
     return hs[len(hs) // 2]
@@ -346,12 +498,13 @@ def 文字化(page: fitz.Page, 字体文件: str | None = None, 原页文字: st
     已有 = _已有文字(page)
     计划: list[替换项] = []
     预备 = []
+    斜排 = []
     for it in items:
         if any((r & it["rc"]).get_area() > 0.5 * it["rc"].get_area() and t.replace(" ", "") == it["t"] for r, t in 已有):
             结果.已是文字.append(it["t"])
             continue
         if it.get("倾斜", 0) > 12 and len(it["t"]) > 1:
-            结果.跳过.append(f"斜排文字（倾斜 {it['倾斜']:.0f}°），未处理：{it['t']} @{[round(v, 1) for v in it['rc']]}")
+            斜排.append(it)
             continue
         box = it["rc"] + (-0.6, -0.6, 0.6, 0.6)
         g = _字形图形(drawings, box)
@@ -408,20 +561,53 @@ def 文字化(page: fitz.Page, 字体文件: str | None = None, 原页文字: st
             continue
         合格.append(p)
     计划 = 合格
+    for it in 斜排:
+        p = _斜排字形(page, it, drawings, 字体文件, 中, 结果)
+        if p:
+            计划.append(p)
     计划 += _补认标注字母(page, drawings, 计划, 结果, 应有)
     if not 计划:
         return 结果
 
     # 删除字形图形（只删完全被框住的图形，穿过的尺寸线保留）
+    删 = dict(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+             text=fitz.PDF_REDACT_TEXT_NONE)
     for p in 计划:
-        page.add_redact_annot(p.字形 + (-0.15, -0.15, 0.15, 0.15))
-    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
-                          text=fitz.PDF_REDACT_TEXT_NONE)
+        if not p.字形们:
+            page.add_redact_annot(p.字形 + (-0.15, -0.15, 0.15, 0.15))
+    page.apply_redactions(**删)
+    # 斜排文字的外接框较大，逐个字形删，免得误删框内的别的线。
+    # 删除框互相重叠时 MuPDF 会漏删，所以一个一个地删
+    for p in 计划:
+        for r in p.字形们:
+            page.add_redact_annot(r + (-0.15, -0.15, 0.15, 0.15))
+            page.apply_redactions(**删)
+    # 删净检查：删除框里不应再有图形。新文字盖在残留字形上时像素核验看不出来，所以单独查
+    框们 = [r + (-0.15, -0.15, 0.15, 0.15) for p in 计划 for r in (p.字形们 or [p.字形])]
+    残 = [d["rect"] for d in page.get_drawings() if any(d["rect"] in b for b in 框们)]
+    if 残:
+        结果.跳过.append(f"警告：有 {len(残)} 个原字形未删净，新文字可能与原图形重叠，请核对 "
+                       f"@{[[round(v, 1) for v in r] for r in 残[:5]]}")
 
     page.insert_font(fontname=字体名, fontfile=字体文件)
     for p in 计划:
         u, t = p.字形, p.文字
         x0, y0, x1, y1 = _墨迹(字体文件, t)  # 以基线起点为原点、单位 em、y 向下
+        if p.角度 is not None:
+            o, u0, v0, u1, v1 = p.斜排参数
+            fs = (v1 - v0) / (y1 - y0)
+            sx = (u1 - u0) / ((x1 - x0) * fs)
+            if not 0.5 <= sx <= 1.6:
+                sx = 1.0
+            a = math.radians(p.角度)
+            eu, ev = fitz.Point(math.cos(a), math.sin(a)), fitz.Point(-math.sin(a), math.cos(a))
+            bu, bv = (u0 + u1) / 2 - (x0 + x1) / 2 * fs * sx, v1 - y1 * fs  # 基线起点（文字坐标）
+            pt = o + eu * bu + ev * bv
+            c, s = math.cos(a), math.sin(a)
+            m = fitz.Matrix(sx, 0, 0, 1, 0, 0) * fitz.Matrix(c, -s, s, c, 0, 0)
+            page.insert_text(pt, t, fontsize=fs, fontname=字体名, color=p.颜色, morph=(pt, m))
+            p.字号, p.水平缩放 = fs, sx
+            continue
         字高 = u.width if p.竖排 else u.height  # 竖排时字形宽度方向是字高
         字长 = u.height if p.竖排 else u.width
         fs = 字高 / (y1 - y0)

@@ -230,6 +230,9 @@ def _结论(r) -> tuple[str, str]:
         return "坏", 文 + f"；.ai 另存失败：{'、'.join(ai错)}"
     if ai:
         文 += f"，已存 {len(ai)} 个 .ai"
+    警 = [x for x in r.跳过 if x.startswith("警告")]
+    if 警:
+        return "坏", 文 + "；有原字形未删净，请看报告"
     斜 = sum(1 for x in r.跳过 if x.startswith("斜排"))
     if 斜:
         return "提醒", 文 + f"；斜排文字 {斜} 处未转换（保持原样）"

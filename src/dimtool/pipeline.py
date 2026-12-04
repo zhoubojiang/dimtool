@@ -76,7 +76,7 @@ def 处理(pdf: str | Path, 输出根: str | Path | None = None, 指定页: int 
         编辑, _ = 裁出(src, loc.页码, loc.整图)
         日志("  识别尺寸文字（OCR）…")
         tx = 文字化(编辑[0], 原页文字=原页文字)
-        结果.替换 = [{"文字": p.文字, "方向": "竖" if p.竖排 else "横", "来源": p.来源, "置信度": round(p.置信度, 3),
+        结果.替换 = [{"文字": p.文字, "方向": f"斜 {p.角度:.0f}°" if p.角度 is not None else "竖" if p.竖排 else "横", "来源": p.来源, "置信度": round(p.置信度, 3),
                     "字号": round(p.字号, 2), "水平缩放": round(p.水平缩放, 3),
                     "位置": [round(v, 1) for v in p.字形]} for p in tx.替换]
         结果.已是文字, 结果.跳过 = tx.已是文字, tx.跳过
@@ -123,7 +123,12 @@ def 处理(pdf: str | Path, 输出根: str | Path | None = None, 指定页: int 
 
 def _平移(p, box: fitz.Rect):
     from dataclasses import replace
-    return replace(p, 字形=p.字形 - (box.x0, box.y0, box.x0, box.y0))
+    d = (box.x0, box.y0, box.x0, box.y0)
+    斜 = None
+    if p.斜排参数:
+        o, *uv = p.斜排参数
+        斜 = (o - box.tl, *uv)
+    return replace(p, 字形=p.字形 - d, 字形们=[r - d for r in p.字形们], 斜排参数=斜)
 
 
 def _可序列化(o):
